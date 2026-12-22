@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { DateRange as DayPickerRange } from "react-day-picker";
+import * as XLSX from "xlsx";
 import {
   Award,
   Search,
@@ -20,6 +21,7 @@ import {
   Plus,
   Pencil,
   FilterX,
+  Download,
 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -43,6 +45,48 @@ import { MembershipStatusBadge } from "@/components/admin/MembershipStatusBadge"
 import { getPresetRange, PRESET_LABELS, type DatePreset } from "@/lib/dateRanges";
 import ConvertToPaidMemberDialog from "@/components/admin/ConvertToPaidMemberDialog";
 import MemberFilterCombobox, { ALL_MEMBERS, type MemberFilterOption } from "@/components/admin/MemberFilterCombobox";
+import { supabase } from "@/integrations/supabase/client";
+import { useToast } from "@/hooks/use-toast";
+
+const STATUS_LABELS: Record<ReturnType<typeof getMembershipStatus>, string> = {
+  active: "Active",
+  expiring_soon: "Expiring Soon",
+  expired: "Expired",
+  unknown: "Not Available",
+};
+
+/** One row of export_valuable_members_for_admin(). */
+interface ValuableMemberExportRow {
+  member_id: string;
+  full_name: string | null;
+  email: string | null;
+  phone: string | null;
+  city: string | null;
+  chapter_name: string | null;
+  committee_badge: string | null;
+  account_status: string | null;
+  registered_on: string | null;
+  paid_joining_date: string | null;
+  paid_valid_through: string | null;
+  invited_by_name: string | null;
+  invited_by_phone: string | null;
+  business_name: string | null;
+  profile_type: string | null;
+  categories: string[] | null;
+  services: string | null;
+  address: string | null;
+  state: string | null;
+  pincode: string | null;
+  gst_number: string | null;
+  website: string | null;
+  linkedin_url: string | null;
+  instagram_url: string | null;
+  facebook_url: string | null;
+}
+
+/** "YYYY-MM-DD" or an ISO timestamp → "22/12/2026"; blank when missing. */
+const formatExportDate = (value: string | null | undefined) =>
+  value ? new Date(value.length === 10 ? value + "T00:00:00" : value).toLocaleDateString("en-IN") : "";
 
 type StatusFilter = "all" | "active" | "expiring_soon" | "expired";
 
@@ -219,6 +263,78 @@ export default function ValuableMembers() {
     setInviterFilter(ALL_MEMBERS);
   };
 
+  const { toast } = useToast();
+  const [exporting, setExporting] = useState(false);
+
+  // Exports exactly the rows the table is showing (search + filters applied),
+  // in the same order, with the full detail set from a dedicated admin RPC.
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      const { data, error } = await (supabase as any).rpc("export_valuable_members_for_admin");
+      if (error) throw error;
+      const detailsById = new Map(((data as ValuableMemberExportRow[] | null) || []).map((d) => [d.member_id, d]));
+
+      const sheetRows = filtered.map((m, i) => {
+        const d: Partial<ValuableMemberExportRow> = detailsById.get(m.member_id) || {};
+        return {
+          "#": i + 1,
+          "Member Name": m.full_name || "",
+          "Mobile Number": d.phone || m.phone || "",
+          "Email Address": d.email || "",
+          "City": d.city || "",
+          "Chapter": d.chapter_name || "",
+          "Committee Badge": d.committee_badge || "",
+          "Business Name": d.business_name || m.business_name || "",
+          "Profile Type": d.profile_type || "",
+          "Business Category": (d.categories || m.categories || []).join(", "),
+          "Services Offered": d.services || "",
+          "Business Address": d.address || "",
+          "State": d.state || "",
+          "Pincode": d.pincode || "",
+          "GST Number": d.gst_number || "",
+          "Website": d.website || "",
+          "LinkedIn": d.linkedin_url || "",
+          "Instagram": d.instagram_url || "",
+          "Facebook": d.facebook_url || "",
+          "Invited By": d.invited_by_name || m.invited_by_name || "",
+          "Invited By Mobile": d.invited_by_phone || "",
+          "Joining Date": formatExportDate(m.paid_joining_date),
+          "Valid Through": formatExportDate(m.paid_valid_through),
+          "Membership Status": STATUS_LABELS[getMembershipStatus(m.paid_valid_through)],
+          "Account Status": (d.account_status || m.status || "").toString().replace(/_/g, " "),
+          "Registered On": formatExportDate(d.registered_on),
+        };
+      });
+
+      const ws = XLSX.utils.json_to_sheet(sheetRows);
+      ws["!cols"] = [
+        { wch: 5 }, { wch: 24 }, { wch: 15 }, { wch: 28 }, { wch: 14 }, { wch: 16 }, { wch: 18 },
+        { wch: 26 }, { wch: 12 }, { wch: 26 }, { wch: 32 }, { wch: 32 }, { wch: 14 }, { wch: 10 },
+        { wch: 18 }, { wch: 28 }, { wch: 28 }, { wch: 28 }, { wch: 28 }, { wch: 24 }, { wch: 15 },
+        { wch: 13 }, { wch: 13 }, { wch: 16 }, { wch: 14 }, { wch: 13 },
+      ];
+      ws["!autofilter"] = { ref: ws["!ref"] || "A1" };
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Valuable Members");
+      const today = new Date().toISOString().slice(0, 10);
+      XLSX.writeFile(wb, `RBN_Valuable_Members_${today}.xlsx`);
+      toast({ title: "Export ready", description: `${sheetRows.length} Valuable Members exported.` });
+    } catch (e) {
+      const message = (e as { message?: string })?.message || String(e);
+      const missingRpc = /export_valuable_members_for_admin/.test(message);
+      toast({
+        title: "Export failed",
+        description: missingRpc
+          ? "The export function isn't set up in the database yet. Run the latest migration and try again."
+          : message,
+        variant: "destructive",
+      });
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
       <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
@@ -230,7 +346,7 @@ export default function ValuableMembers() {
             Manage active Valuable Members, track membership validity, and prepare for renewals.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Select
             value={preset}
             onValueChange={(v) => {
@@ -273,6 +389,16 @@ export default function ValuableMembers() {
               </PopoverContent>
             </Popover>
           )}
+          <Button
+            variant="outline"
+            onClick={handleExport}
+            disabled={exporting || isLoading || filtered.length === 0}
+            className="whitespace-nowrap"
+            title="Export the members shown below, with full details and Invited By"
+          >
+            {exporting ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Download className="h-4 w-4 mr-1.5" />}
+            Export
+          </Button>
           <Button variant="royal" onClick={() => setAddOpen(true)} className="whitespace-nowrap">
             <Plus className="h-4 w-4 mr-1.5" /> New Valuable Member
           </Button>
